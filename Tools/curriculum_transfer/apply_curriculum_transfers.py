@@ -408,7 +408,140 @@ def plan_package(
             )
         )
 
+    validate_lesson_transfer_registration(zf, manifest, github_root, planned)
     return package_id, planned
+
+
+
+# MAPS three-course lesson delivery gate. This runs before ANY file is applied.
+# Google Drive IDs cannot be derived from local Drive-for-Desktop filenames.
+PLANNER_INDEX_REL = 'shared_ui/agenda/course_sources.json'
+LESSON_DRIVE_COURSES = {
+    'algebra1_lessons_drive': ('algebra1', 'Alg1'),
+    'apcalc_lessons_drive': ('apcalc', 'APCalc'),
+    'physics_lessons_drive': ('physics', 'Phy'),
+}
+PLANNER_DRIVE_URL = re.compile(r'^https://drive\.google\.com/file/d/[A-Za-z0-9_-]{12,160}/view$')
+PLANNER_ID = re.compile(r'^[A-Za-z0-9_.-]{1,120}$')
+
+
+def validate_planner_index_document(data: Any, old: Optional[Any] = None) -> None:
+    """Fail closed if an index is invalid, duplicated, or drops older sources."""
+    if not isinstance(data, dict) or data.get('schema') != 'maps-course-sources/1':
+        raise TransferError('PLANNER_INDEX_INVALID: unsupported source index schema')
+    courses = data.get('courses')
+    if not isinstance(courses, dict) or set(LESSON_DRIVE_COURSES[k][0] for k in LESSON_DRIVE_COURSES) - set(courses):
+        raise TransferError('PLANNER_INDEX_INVALID: all three courses must be present')
+    prefixes = {'algebra1': 'Alg1', 'apcalc': 'APCalc', 'physics': 'Phy'}
+    for course, prefix in prefixes.items():
+        record = courses.get(course)
+        if not isinstance(record, dict) or not isinstance(record.get('lessons'), list) or not isinstance(record.get('supports'), list):
+            raise TransferError(f'PLANNER_INDEX_INVALID: {course} needs lessons and supports arrays')
+        ids, urls = set(), set()
+        for kind in ('lessons', 'supports'):
+            for item in record[kind]:
+                if not isinstance(item, dict):
+                    raise TransferError(f'PLANNER_INDEX_INVALID: non-object {course} {kind}')
+                ident, label = item.get('id'), item.get('label')
+                url = item.get('student_url') if kind == 'lessons' else item.get('url')
+                filename = item.get('student_filename', '') if kind == 'lessons' else item.get('filename', '')
+                if not isinstance(ident, str) or not PLANNER_ID.fullmatch(ident):
+                    raise TransferError(f'PLANNER_INDEX_INVALID: invalid {course} ID')
+                if not isinstance(label, str) or not label.strip() or len(label) > 110:
+                    raise TransferError(f'PLANNER_INDEX_INVALID: invalid label for {course}/{ident}')
+                if not isinstance(url, str) or not PLANNER_DRIVE_URL.fullmatch(url):
+                    raise TransferError(f'PLANNER_INDEX_INVALID: verified Drive PDF URL required for {course}/{ident}')
+                if ident in ids or url in urls:
+                    raise TransferError(f'PLANNER_INDEX_INVALID: duplicate lesson/support ID or URL for {course}/{ident}')
+                ids.add(ident); urls.add(url)
+                if kind == 'lessons':
+                    if not isinstance(filename, str) or not filename.startswith(prefix + '_') or not filename.endswith('_Student.pdf'):
+                        raise TransferError(f'PLANNER_INDEX_INVALID: incorrect student PDF name for {course}/{ident}')
+                    teacher_url, teacher_file = item.get('teacher_url', ''), item.get('teacher_filename', '')
+                    if teacher_url or teacher_file:
+                        if not isinstance(teacher_url, str) or not PLANNER_DRIVE_URL.fullmatch(teacher_url):
+                            raise TransferError(f'PLANNER_INDEX_INVALID: teacher URL required for {course}/{ident}')
+                        if not isinstance(teacher_file, str) or not teacher_file.startswith(prefix + '_') or not teacher_file.endswith('_Teacher.pdf'):
+                            raise TransferError(f'PLANNER_INDEX_INVALID: incorrect teacher PDF name for {course}/{ident}')
+                elif filename and (not isinstance(filename, str) or not filename.startswith(prefix + '_') or not filename.endswith('.pdf') or filename.endswith('_Teacher.pdf')):
+                    raise TransferError(f'PLANNER_INDEX_INVALID: bad support name for {course}/{ident}')
+        if old is not None:
+            previous = old.get('courses', {}).get(course, {})
+            if not isinstance(previous, dict):
+                raise TransferError(f'PLANNER_INDEX_INVALID: malformed previous index for {course}')
+            for kind in ('lessons', 'supports'):
+                indexed = {row['id']: row for row in record[kind]}
+                for prior in previous.get(kind, []):
+                    if not isinstance(prior, dict) or prior.get('id') not in indexed or indexed[prior['id']] != prior:
+                        raise TransferError(f'PLANNER_INDEX_RETENTION_REQUIRED: do not delete or change previously approved {course}/{kind} entries')
+
+
+def validate_lesson_transfer_registration(zf: zipfile.ZipFile, manifest: Dict[str, Any], github_root: Path, planned: List[PlannedAction]) -> None:
+    """Each new student PDF needs a verified registration or explicit pending marker."""
+    index_dest = github_root / 'maps_memories' / PLANNER_INDEX_REL
+    index_item = next((item for item in planned if item.destination == index_dest and item.action != 'delete'), None)
+    # Never make unrelated Curriculum Transfers depend on the Planner index.
+    student_related = any(entry.get('root') in LESSON_DRIVE_COURSES and
+        entry.get('action') in ('create', 'replace') and
+        str(entry.get('path', '')).endswith('_Student.pdf')
+        for entry in manifest.get('files', []))
+    if not index_item and not student_related and not manifest.get('planner_registration_pending'):
+        return
+    previous = None
+    if index_dest.is_file():
+        try:
+            previous = json.loads(index_dest.read_text(encoding='utf-8'))
+        except (ValueError, OSError) as exc:
+            raise TransferError('PLANNER_INDEX_INVALID: existing shared index is unreadable') from exc
+    if index_item:
+        try:
+            data = json.loads(zf.read(index_item.source).decode('utf-8'))
+        except (ValueError, UnicodeError) as exc:
+            raise TransferError('PLANNER_INDEX_INVALID: replacement is not valid JSON') from exc
+        validate_planner_index_document(data, previous)
+    else:
+        data = previous
+    student_files = []
+    for entry in manifest.get('files', []):
+        alias = entry.get('root')
+        if alias not in LESSON_DRIVE_COURSES or entry.get('action') not in ('create', 'replace'):
+            continue
+        path = PurePosixPath(entry['path'])
+        if path.name.endswith('_Student.pdf') and not any(p.lower() in ('teacher', 'assets', 'data') for p in path.parts[:-1]):
+            student_files.append((alias, path))
+    pending = manifest.get('planner_registration_pending', [])
+    if not isinstance(pending, list):
+        raise TransferError('PLANNER_REGISTRATION_INVALID: pending must be an array')
+    pending_names = set()
+    for row in pending:
+        if not isinstance(row, dict) or row.get('root') not in LESSON_DRIVE_COURSES or not isinstance(row.get('path'), str):
+            raise TransferError('PLANNER_REGISTRATION_INVALID: each pending row needs root and path')
+        key = (row['root'], row['path'])
+        if key in pending_names:
+            raise TransferError('PLANNER_REGISTRATION_INVALID: duplicate pending file')
+        pending_names.add(key)
+        if not isinstance(row.get('reason'), str) or 'Drive' not in row['reason']:
+            raise TransferError('PLANNER_REGISTRATION_INVALID: state the missing verified Drive ID')
+    for alias, path in student_files:
+        course, _prefix = LESSON_DRIVE_COURSES[alias]
+        filename = path.name
+        course_record = data.get('courses', {}).get(course, {}) if isinstance(data, dict) else {}
+        rows = (course_record.get('lessons') or []) + (course_record.get('supports') or [])
+        registered = any(row.get('student_filename', row.get('filename')) == filename and
+                         PLANNER_DRIVE_URL.fullmatch(str(row.get('student_url', row.get('url', ''))))
+                         for row in rows if isinstance(row, dict))
+        pending_key = (alias, path.as_posix())
+        if not registered and pending_key not in pending_names:
+            raise TransferError(
+                'PLANNER_REGISTRATION_MISSING: ' + alias + '/' + path.as_posix() +
+                '; include a verified entry in maps_memories/shared_ui/agenda/course_sources.json '
+                'in this transfer, or declare planner_registration_pending with the exact file path '
+                'when Google Drive has not assigned its ID yet. No files were applied.')
+        if registered and pending_key in pending_names:
+            raise TransferError('PLANNER_REGISTRATION_INVALID: a verified file must not also be pending')
+    if pending_names - {(alias, path.as_posix()) for alias, path in student_files}:
+        raise TransferError('PLANNER_REGISTRATION_INVALID: pending list contains files not in transfer')
+
 
 
 def write_payload_atomic(zf: zipfile.ZipFile, source: str, dest: Path, mode: Optional[int]) -> None:
@@ -813,6 +946,8 @@ def process_package(
             package_id, planned = plan_package(package, zf, manifest, github_root, approved_roots, local_only_mode)
             lines.append(f"Package id: {package_id}")
             lines.append(f"Validated actions: {len(planned)}")
+            for record in manifest.get("planner_registration_pending", []):
+                lines.append("PLANNER REGISTRATION PENDING (not yet in dropdown): " + record["root"] + "/" + record["path"] + " — " + record["reason"])
 
             if not local_only_mode:
                 repo_plans, local_only_paths = build_repo_plans(planned, github_root)
