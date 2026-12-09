@@ -5,6 +5,12 @@
 **Repository location:** `memories/_question_structure/recipes/ALG1_CHAPTER_BANK_BUILD_RECIPE.md`  
 **Current pilot:** Algebra 1, Chapter 4 — Systems of Equations.
 
+## NEW default for all new Assessment / Practice bank builds (2026-12-08)
+
+**Read first:** `maps_memories/standards/question_banks/LEARNING_GOAL_DIFFICULTY_BANK_BUILD_STANDARD_20261208.md`. This is the newer teacher-approved **learning-goal-first assessment bank design**: for each approved learning goal, establish **Easy / Medium / Hard** question families (approximately three meaningful families at each level to start), with **Apply** as a question-type tag at an appropriate level, and use **supporting skills chiefly to design Practice / Direct Skills**. Preserve good existing families, choose less-recent eligible forms within the selected level, and respect teacher approval and grading boundaries. Start every future bank task by designing or confirming the LG-level difficulty progression **before** the chapter-specific pass sequence below.
+
+The five-pass sequence, exact original CPM Review & Preview protection, QA, approval gate, and transport rules in this older recipe still apply where relevant; older *per-supporting-skill assessment difficulty* assumptions do not override the later approved LG-first method. For other courses, derive level definitions from that course's actual approved goals rather than blindly copying Algebra 1 examples. This pointer does not authorize a rebuild or code change by itself.
+
 ## Exact new-chat trigger and required behavior
 
 > **Read bank memory and start Alg 1 Chapter 4.**
