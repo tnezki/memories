@@ -125,7 +125,19 @@ def validate_course_lesson_destination(alias: str, rel: PurePosixPath) -> None:
         raise TransferError("LEGACY_LESSON_LAYOUT_REJECTED: write directly under ch_NN/lesson_..., without lessons_google_drive or chXX_lessons")
     if len(parts) == 1 and re.fullmatch(r"00_START_HERE_[A-Za-z0-9_ -]+\.(html|md|pdf)", parts[0], re.I):
         return
-    if len(parts) < 3 or not re.fullmatch(r"ch_[0-9]{2}", parts[0]):
+    # Algebra 1 Four-Week Modified Lessons have an existing teacher-owned
+    # ch_4a/4a.x.y/<mode>[/teacher]/file layout. Preserve that exact layout;
+    # do not weaken the chapter guards for Physics, AP Calculus, or other paths.
+    standard_chapter = len(parts) >= 3 and re.fullmatch(r"ch_[0-9]{2}", parts[0])
+    fourweek_ch4a = (
+        alias == "algebra1_lessons_drive"
+        and len(parts) in (4, 5)
+        and parts[0] == "ch_4a"
+        and re.fullmatch(r"4a\.[1-9][0-9]?\.[1-9][0-9]?", parts[1])
+        and parts[2] in ("regular", "regular_continued", "sub", "monday")
+        and (len(parts) == 4 or parts[3] == "teacher")
+    )
+    if not (standard_chapter or fourweek_ch4a):
         raise TransferError("COURSE_LESSON_LAYOUT_REQUIRED: use ch_NN/lesson_id/filename in __MAPS_Courses/<Course>")
     if parts[1].startswith("lesson_") and len(parts) < 3:
         raise TransferError("COURSE_LESSON_LAYOUT_REQUIRED: lesson requires file within lesson folder")
