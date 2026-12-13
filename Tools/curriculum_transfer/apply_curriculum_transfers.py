@@ -974,6 +974,34 @@ def process_package(
             lines.append(f"Backup root: {backup_root}")
             verify_applied(zf, planned)
             lines.append("Post-apply verification: PASS")
+            # After a successful local Four-Week bank replacement, regenerate
+            # student-safe pools and exact graph assets into the public local
+            # algebra worktree. Never commit, push, or upload.
+            relevant = any(
+                x.destination_rel in (
+                    'Algebra1_FourWeek_Tool/banks/data/ALG1_CH03_FAMILY_SETS_V2.json',
+                    'Algebra1_FourWeek_Tool/banks/data/ALG1_CH4A_FAMILY_SETS_V1.json',
+                    'Algebra1_FourWeek_Tool/banks/data/ALG1_CH5A_FAMILY_SETS_V1.json',
+                    'algebra/student_practice_builder/publish_from_fourweek.py',
+                )
+                for x in planned
+            )
+            if relevant:
+                publisher = github_root / 'algebra' / 'student_practice_builder' / 'publish_from_fourweek.py'
+                if publisher.is_file():
+                    import subprocess
+                    run = subprocess.run(
+                        [sys.executable, str(publisher), '--workspace', str(github_root)],
+                        capture_output=True, text=True, timeout=180, check=False,
+                    )
+                    if run.returncode:
+                        lines.append('STUDENT PRACTICE PUBLISH WARNING: ' +
+                                     (run.stderr or run.stdout).strip()[-800:])
+                    else:
+                        lines.append('STUDENT PRACTICE LOCAL EXPORT: VERIFIED; ' +
+                                     'teacher still commits/pushes algebra using GitHub Desktop')
+                else:
+                    lines.append('STUDENT PRACTICE PUBLISH WARNING: publisher is not installed')
 
             if local_only_mode:
                 lines.append("Git mode: LOCAL ONLY. No Git actions were run.")
