@@ -352,3 +352,143 @@ function isValidEmail_(v){return /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(String(
 function baseName_(p){const a=String(p||'').split('/');return a[a.length-1]||'report.pdf';}
 function naturalCompare_(a,b){return String(a||'').localeCompare(String(b||''),undefined,{numeric:true,sensitivity:'base'});}
 function safeError_(e){return String(e&&e.message?e.message:e||'Unknown error').slice(0,500);}
+
+// Algebra 1 Four-Week JSON-only sender. This is an ADDITIVE, separate path:
+// the existing Student Data Tools PDF ZIP sender remains unchanged.
+const FOURWEEK_JSON = Object.freeze({
+  SCHEMA:'cpm-portfolio-email-batch/2',FOLDER:'FourWeek Current JSON',
+  FILE:'current_fourweek_batch.json',MAX_BYTES:2500000
+});
+
+function fourweekLoadJson(text){
+  assertAuthorized_();
+  if(typeof text!=='string'||!text.trim()||text.length>FOURWEEK_JSON.MAX_BYTES)
+    throw new Error('Choose the current private Four-Week email JSON (maximum 2.5 MB).');
+  let incoming;try{incoming=JSON.parse(text);}catch(e){throw new Error('The Four-Week file is not valid JSON.');}
+  if(!incoming||incoming.schema!==FOURWEEK_JSON.SCHEMA||incoming.delivery_status!=='PREPARED_NOT_SENT'
+      ||incoming.course!=='Algebra 1'||!Array.isArray(incoming.messages)||!incoming.messages.length
+      ||incoming.messages.length>120||incoming.student_count!==incoming.messages.length)
+    throw new Error('Only a current Four-Week email batch/2 export is accepted.');
+  const seen=new Set();
+  incoming.messages.forEach(function(row){
+    if(!row||!/^[0-9]{4,15}$/.test(String(row.student_key||''))||seen.has(row.student_key))
+      throw new Error('Invalid or repeated student ID in Four-Week batch.');
+    seen.add(row.student_key);
+    if(row.identity_verified!==true||!String(row.student_name||'').trim()||!isValidEmail_(row.to))
+      throw new Error('Unverified student identity or recipient in the Four-Week batch.');
+    if(!Array.isArray(row.bcc)||row.bcc.some(x=>!isValidEmail_(x))||row.bcc.length>12)
+      throw new Error('An invalid guardian/support recipient was found.');
+    if(!/^https:\/\/drive\.google\.com\/drive\/(?:u\/[0-9]+\/)?folders\/[A-Za-z0-9_-]{10,}$/.test(String(row.folder_url||'')))
+      throw new Error('A verified permanent Google Drive folder URL is missing.');
+    if(!/^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*$/.test(String(row.practice_url||''))
+       ||/https:\/\/(?:localhost|127\.0\.0\.1)(?=[:/])/i.test(row.practice_url))
+      throw new Error('A valid public HTTPS Practice Builder URL is missing.');
+    if(String(row.subject||'').length>180||!row.subject||!row.htmlBody||!row.textBody
+       ||row.htmlBody.length>90000||row.textBody.length>12000)
+      throw new Error('Incomplete or oversized Four-Week email body.');
+    if(/<\s*(?:script|iframe|object|embed|form|img)\b|\bon[a-z]+\s*=|javascript:/i.test(row.htmlBody)
+       ||!row.htmlBody.includes(row.folder_url)||!row.htmlBody.includes(row.practice_url))
+      throw new Error('Email body has an unexpected or unsafe HTML element/link.');
+    const expected=sha256Text_(row.student_key+'\n'+row.to+'\n'+row.bcc.join(',')+'\n'+row.htmlBody);
+    if(expected!==String(row.message_sha256||'').toLowerCase())
+      throw new Error('Private Four-Week email content hash mismatch. Export again from the teacher tool.');
+  });
+  const app=getAppFolder_(),old=app.getFoldersByName(FOURWEEK_JSON.FOLDER);
+  while(old.hasNext())old.next().setTrashed(true);
+  const dir=app.createFolder(FOURWEEK_JSON.FOLDER);
+  dir.createFile(FOURWEEK_JSON.FILE,JSON.stringify(incoming),'application/json');
+  return fourweekPreflight({excludedStudentKeys:[]});
+}
+
+function fourweekRead_(){
+  assertAuthorized_();
+  const app=getAppFolder_(),it=app.getFoldersByName(FOURWEEK_JSON.FOLDER);
+  if(!it.hasNext())throw new Error('No Four-Week JSON loaded. Export it from the Four-Week Tool and load it here.');
+  const folder=it.next();if(it.hasNext())throw new Error('Duplicate Four-Week staging folders.');
+  const file=getOptionalSingleFile_(folder,FOURWEEK_JSON.FILE);
+  if(!file)throw new Error('Current Four-Week sender JSON is missing.');
+  const text=file.getBlob().getDataAsString('UTF-8');
+  if(text.length>FOURWEEK_JSON.MAX_BYTES)throw new Error('Staged Four-Week JSON is oversized.');
+  const data=JSON.parse(text);
+  if(data.schema!==FOURWEEK_JSON.SCHEMA||!Array.isArray(data.messages)||data.student_count!==data.messages.length)
+    throw new Error('The Four-Week package in private staging changed. Reload it.');
+  return data;
+}
+
+function fourweekPreflight(request){
+  assertAuthorized_();request=request||{};
+  const data=fourweekRead_();
+  const excluded=new Set((Array.isArray(request.excludedStudentKeys)?request.excludedStudentKeys:[]).map(String));
+  const sent=new Set(readSendLog_().filter(x=>x.mode==='LIVE'&&x.status==='SENT')
+     .map(x=>String(x.student_key)+'|'+String(x.report_sha256).toLowerCase()));
+  const rows=data.messages.map(function(r){
+    const issues=[],included=!excluded.has(r.student_key);
+    if(!isValidEmail_(r.to))issues.push('Missing valid student email');
+    if(!Array.isArray(r.bcc)||r.bcc.some(x=>!isValidEmail_(x)))issues.push('Invalid BCC recipient');
+    if(r.identity_verified!==true)issues.push('Student identity is unverified');
+    if(!String(r.folder_url||'').startsWith('https://drive.google.com/drive/'))issues.push('Drive folder link unverified');
+    if(!String(r.practice_url||'').startsWith('https://'))issues.push('Practice Builder link unverified');
+    const hash=sha256Text_(r.student_key+'\n'+r.to+'\n'+r.bcc.join(',')+'\n'+r.htmlBody);
+    if(hash!==String(r.message_sha256||''))issues.push('Email body changed after export');
+    const alreadySent=sent.has(String(r.student_key)+'|'+hash);
+    return {studentKey:r.student_key,studentName:r.student_name,period:r.period,
+       to:r.to,bcc:r.bcc,subject:r.subject,htmlBody:r.htmlBody,textBody:r.textBody,
+       messageSha256:hash,reportSha256:hash,course:'Algebra 1',unit:0,
+       included:included,issues:issues,alreadySent:alreadySent,
+       sendable:included&&!issues.length&&!alreadySent,
+       status:!included?'OMITTED':issues.length?'BLOCKED':alreadySent?'ALREADY SENT':'READY'};
+  });
+  rows.sort((a,b)=>naturalCompare_(a.period,b.period)||a.studentName.localeCompare(b.studentName));
+  const ready=rows.filter(x=>x.sendable),total=ready.reduce((n,r)=>n+1+r.bcc.length,0);
+  const blocking=rows.filter(x=>x.included&&x.issues.length).length;
+  const out={ok:true,source:'FOURWEEK_JSON',generatedAt:data.generated_at||'',
+     rows:rows,sendableMessageCount:ready.length,recipientCountToSend:total,blockingCount:blocking,
+     remainingRecipientQuota:MailApp.getRemainingDailyQuota(),
+     canSendLive:!blocking&&ready.length>0&&MailApp.getRemainingDailyQuota()>=total};
+  out.digest=sha256Text_(JSON.stringify(rows.map(x=>({id:x.studentKey,sha:x.messageSha256,
+    to:x.to,bcc:x.bcc,included:x.included,issues:x.issues,alreadySent:x.alreadySent}))));
+  return out;
+}
+
+function fourweekGuard_(req,pf){
+  if(!req||String(req.digest||'')!==pf.digest)throw new Error('Recipient selection/content changed. Recheck before sending.');
+  if(pf.blockingCount)throw new Error('The included Four-Week rows contain blocking issues.');
+}
+
+function fourweekSendTest(request){
+  const c=getConfig_();assertAuthorized_();
+  const pf=fourweekPreflight(request||{});fourweekGuard_(request,pf);
+  const row=pf.rows.find(x=>x.sendable&&x.studentKey===String(request.studentKey||''));
+  if(!row)throw new Error('Choose a sendable student for the teacher-only test.');
+  MailApp.sendEmail({to:c.teacherEmail,subject:'[TEST] '+row.subject,
+    body:'TEACHER TEST ONLY - No student or family received this.\n\n'+row.textBody,
+    htmlBody:'<p><strong>TEACHER TEST ONLY</strong></p>'+row.htmlBody,
+    name:c.teacherDisplayName});
+  appendSendLog_(row,'TEST',c.teacherEmail,'','SENT','');
+  return{ok:true,message:'One exact Four-Week email sent to the teacher only.',studentName:row.studentName};
+}
+
+function fourweekSendLive(request){
+  const c=getConfig_();assertAuthorized_();request=request||{};
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(30000))throw new Error('Another email send is running.');
+  try{
+    const pf=fourweekPreflight(request);fourweekGuard_(request,pf);
+    const rows=pf.rows.filter(x=>x.sendable);
+    if(!rows.length||!pf.canSendLive)throw new Error('The live send is not ready.');
+    if(request.approval!=='LIVE SEND '+rows.length)throw new Error('Explicit live-send confirmation is missing.');
+    if(MailApp.getRemainingDailyQuota()<pf.recipientCountToSend)throw new Error('Insufficient recipient quota.');
+    let sent=0,failed=0;const failures=[];
+    for(const row of rows){
+      try{
+        const args={to:row.to,subject:row.subject,body:row.textBody,htmlBody:row.htmlBody,name:c.teacherDisplayName};
+        const bcc=dedupeEmails_(row.bcc.filter(e=>e.toLowerCase()!==row.to.toLowerCase()));
+        if(bcc.length)args.bcc=bcc.join(',');
+        MailApp.sendEmail(args);
+        appendSendLog_(row,'LIVE',row.to,bcc.join('|'),'SENT','');sent++;
+      }catch(e){const error=safeError_(e);failed++;failures.push({studentName:row.studentName,error:error});
+        appendSendLog_(row,'LIVE',row.to,'','FAILED',error);}
+    }
+    return{ok:failed===0,sent:sent,failed:failed,failures:failures};
+  }finally{lock.releaseLock();}
+}

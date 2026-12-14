@@ -5,9 +5,24 @@
 body{font-family:Arial,sans-serif;background:#f3f5f8;color:#17202a;margin:0}main{max-width:1320px;margin:20px auto;padding:0 16px}.card{background:#fff;border:1px solid #d9e0e8;border-radius:14px;padding:16px;margin-bottom:14px}h1{margin:0 0 4px}.muted{color:#667085;font-size:12px}.version{display:inline-block;margin-left:8px;padding:2px 7px;border-radius:999px;background:#e9f1fb;color:#244d78;font-size:11px}button{padding:10px 13px;border-radius:8px;border:1px solid #aab8c7;background:#fff;font-weight:700;cursor:pointer}button.primary{background:#245b87;color:#fff;border-color:#245b87}button.live{background:#a42418;color:#fff;border-color:#a42418;font-size:15px;padding:12px 18px}button:disabled{opacity:.42;cursor:not-allowed}.status{padding:11px;border-radius:8px;background:#f6f8fb;border:1px solid #d9e0e8;margin-top:10px;display:flex;gap:9px;align-items:center}.ok{background:#eefaf3;border-color:#b7dfc7}.bad{background:#fff1f0;border-color:#efbbb6}.dirty{background:#fff8e8;border-color:#e5c56d}.spinner{width:16px;height:16px;border:3px solid #c9d8e7;border-top-color:#245b87;border-radius:50%;animation:spin .85s linear infinite;flex:0 0 auto}@keyframes spin{to{transform:rotate(360deg)}}.tablewrap{overflow:auto}table{width:100%;min-width:1380px;border-collapse:collapse;font-size:12px}th,td{border-bottom:1px solid #e4e9ef;padding:8px;vertical-align:top;text-align:left}th{background:#f8fafc;position:sticky;top:0}.pill{display:inline-block;padding:2px 6px;border-radius:999px;background:#eef2f6;margin:1px 2px 1px 0;font-size:11px}.warn{color:#8a5700}.err{color:#a42418}.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.right{margin-left:auto}.sendcol{width:48px;text-align:center}.student{min-width:150px}.mgcol{width:48px;text-align:center;white-space:nowrap}.mggrade{display:inline-block;min-width:24px;padding:3px 6px;border-radius:999px;background:#eef2f6;font-weight:700;text-align:center}.reviewbar{position:sticky;bottom:0;z-index:5;box-shadow:0 -6px 18px rgba(23,32,42,.08)}.live-warning{border:1px solid #e0aaa6;background:#fff1f0;color:#7b1915;padding:10px 12px;border-radius:8px;font-weight:700;margin-top:10px}.package{display:grid;grid-template-columns:1fr auto;gap:12px;align-items:end}@media(max-width:760px){.package{grid-template-columns:1fr}}input[type=file]{width:100%;padding:9px;border:1px solid #bcc8d5;border-radius:8px;background:#fff}.meta{display:flex;gap:18px;flex-wrap:wrap;margin-top:8px;color:#495667}.note{max-width:260px;white-space:pre-wrap}
 </style></head><body><main>
 <div class="card"><h1>Portfolio Report Email Delivery <span class="version" id="version">v3.3</span></h1><div class="muted">This sender no longer reads Portfolio grades, rosters, or recipients from Google Drive. Load the private sender package created from current local <b>_portfolio_data</b>, review it, test one student, then use the clearly labeled live send.</div></div>
+<div class="card" id="fourweekJsonPanel">
+<h2 style="margin-top:0">Algebra 1 Four-Week · HTML Email Sender</h2>
+<p class="muted">Load the teacher-reviewed JSON exported from Four-Week Tool. This path has no PDF attachments. The first live send must follow a test to your school address.</p>
+<div class="actions"><input id="fourweekJsonFile" type="file" accept=".json,application/json" style="flex:1;min-width:250px">
+<button id="fwJsonLoad" class="primary" type="button">Load Sender JSON</button></div>
+<div id="fwJsonStatus" class="status">No Four-Week JSON loaded. Nothing has been sent.</div>
+<div class="tablewrap" style="max-height:430px;overflow:auto"><table style="min-width:880px"><thead><tr><th>Include</th><th>Student</th><th>Period</th><th>To</th><th>Guardian/support BCC</th><th>Verified</th></tr></thead><tbody id="fwJsonRows"></tbody></table></div>
+<div class="actions" style="padding-top:12px"><button id="fwJsonRecheck" disabled>Recheck Recipients</button><span class="right" id="fwJsonCount"></span></div>
+<div class="actions" style="padding-top:10px"><label>Teacher-only test <select id="fwJsonTestStudent" disabled></select></label><button id="fwJsonPreview" disabled>Preview Email</button><button id="fwJsonTest" disabled>Send Test to Me</button>
+<button class="live right" id="fwJsonLive" disabled>LIVE SEND — NOT READY</button></div>
+<div id="fwJsonEmailPreview" hidden><iframe id="fwJsonEmailFrame" title="Four-Week HTML Email preview" sandbox="allow-same-origin" style="width:100%;height:670px;border:1px solid #c3d5e0;background:white"></iframe></div>
+<p class="live-warning">Only the red LIVE SEND button transmits real messages. Each student receives a separate email; guardians and support staff, when included in the JSON, are BCC. No PDFs are attached. Review every recipient before sending.</p>
+</div>
+<details class="card" style="margin-top:16px"><summary style="cursor:pointer;font-weight:bold">Older Student Data Tools PDF ZIP sender (legacy)</summary>
 <div class="card"><div class="package"><div><b>Local sender package</b><div class="muted">Choose <code>Portfolio_Email_Sender_Package.zip</code> from the Unit's <code>06 Email Delivery/Current</code> folder.</div><input id="packageZip" name="packageZip" type="file" accept=".zip,application/zip"></div><button id="loadPackage" type="button" class="primary">Load Local Package</button></div><div id="packageMeta" class="meta"></div><div class="actions" style="margin-top:10px"><label><input id="supportStaff" type="checkbox" checked> BCC active support staff listed in this package</label><span class="right muted" id="quota"></span></div><div id="status" class="status">Loading…</div></div>
 <div class="card"><div class="tablewrap"><table><thead><tr><th class="sendcol">Send</th><th class="student">Student</th><th>Period</th><th class="mgcol">MG1</th><th class="mgcol">MG2</th><th class="mgcol">MG3</th><th class="mgcol">MG4</th><th>Student email</th><th>Guardians</th><th>Support staff</th><th>Notes in package</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></div>
 <div class="card reviewbar"><div id="summary" class="status">Load a current local sender package before sending.</div><div class="actions" style="margin-top:12px"><button id="recheck" class="primary" disabled>Recheck</button><span><b>Optional test:</b></span><select id="testStudent" style="max-width:280px" disabled></select><button id="test" disabled>Send Test to Me</button><span class="right"></span><button id="send" class="live" disabled>LIVE SEND — NOT READY</button></div><div class="live-warning"><b>LIVE SEND:</b> The red button sends a real email now to every checked READY student in the loaded local package. Guardians and active support staff are BCC'd when listed. Use the test button first if you want to inspect one exact message and attachment.</div></div>
+</details>
 <script>
 const $=id=>document.getElementById(id);let boot=null,pf=null,busy=false,dirty=false;
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}function escAttr(s){return esc(s)}
@@ -49,4 +64,78 @@ $('supportStaff').onchange=markDirty;
 $('test').onclick=async()=>{if(busy)return;try{if(!pf||dirty)throw new Error('Click Recheck before sending a test.');setBusy(true,'Sending one test email to you only…');const r=await call('sendTestToMe',{...request(),studentKey:$('testStudent').value});setStatus(r.message+' No student or family was emailed.','ok')}catch(e){setStatus(e.message||e,'bad')}finally{busy=false;updateActionState()}};
 $('send').onclick=async()=>{if(busy)return;try{if(!pf||dirty)throw new Error('Click Recheck before the live send.');const students=pf.sendableMessageCount,recipients=pf.recipientCountToSend;const warning=`LIVE SEND\n\nThis will send ${students} REAL student emails NOW.\nGuardians and active support staff will be BCC'd where listed.\nTotal recipients: ${recipients}.\n\nThis is not a test. Continue?`;if(!confirm(warning))return;setBusy(true,`LIVE SEND IN PROGRESS — emailing ${students} students now…`);const r=await call('sendLiveReports',request());pf=await call('runPreflight',{excludedStudentKeys:excluded(),includeSupportStaff:$('supportStaff').checked});render();setStatus(`LIVE SEND COMPLETE — ${r.sent} student emails sent; ${r.failed} failed.`,r.failed===0?'ok':'bad')}catch(e){setStatus(e.message||e,'bad')}finally{busy=false;updateActionState()}};
 init();
-</script></main></body></html>
+</script>
+<script>
+(()=>{'use strict';
+ const $=id=>document.getElementById(id);let pf=null,busy=false,dirty=false;
+ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const action=(name,arg)=>new Promise((resolve,reject)=>{
+   const runner=google.script.run.withSuccessHandler(resolve).withFailureHandler(e=>reject(new Error(e&&e.message||String(e))));
+   if(name==='load')runner.fourweekLoadJson(arg);
+   else if(name==='preflight')runner.fourweekPreflight(arg);
+   else if(name==='test')runner.fourweekSendTest(arg);
+   else if(name==='live')runner.fourweekSendLive(arg);
+   else reject(Error('Unknown Four-Week sender action.'));
+ });
+ const status=(msg,bad=false)=>{const el=$('fwJsonStatus');el.className='status '+(bad?'bad':'ok');el.textContent=msg;};
+ const omitted=()=>[...document.querySelectorAll('#fwJsonRows input[type=checkbox]')].filter(e=>!e.checked).map(e=>e.value);
+ const request=()=>({excludedStudentKeys:omitted(),digest:pf?.digest});
+ function buttons(){
+   const ok=pf&&!dirty&&!busy,ready=ok&&pf.rows.some(r=>r.sendable);
+   $('fwJsonLoad').disabled=busy;$('fourweekJsonFile').disabled=busy;
+   $('fwJsonRecheck').disabled=!pf||busy;$('fwJsonTestStudent').disabled=!ready;
+   $('fwJsonTest').disabled=!ready;$('fwJsonPreview').disabled=!ready;$('fwJsonLive').disabled=!(ready&&pf.canSendLive);
+   $('fwJsonLive').textContent=ready&&pf.canSendLive?'LIVE SEND — EMAIL '+pf.sendableMessageCount+' STUDENTS NOW':'LIVE SEND — NOT READY';
+ }
+ function render(){
+   if(!pf)return;
+   $('fwJsonRows').innerHTML=pf.rows.map(r=>`<tr><td><input type="checkbox" value="${esc(r.studentKey)}" ${r.included?'checked':''}></td>
+     <td><strong>${esc(r.studentName)}</strong></td><td>${esc(r.period)}</td><td>${esc(r.to)}</td>
+     <td>${r.bcc.map(x=>`<span class="pill">${esc(x)}</span>`).join('')||'none'}</td><td>${esc(r.status)}${r.issues.map(x=>'<div class="err">'+esc(x)+'</div>').join('')}</td></tr>`).join('');
+   $('fwJsonCount').textContent=pf.sendableMessageCount+' student emails · '+pf.recipientCountToSend+' recipients · '+pf.blockingCount+' blocked';
+   $('fwJsonTestStudent').innerHTML=pf.rows.filter(r=>r.sendable).map(r=>`<option value="${esc(r.studentKey)}">${esc(r.studentName)}</option>`).join('');
+   document.querySelectorAll('#fwJsonRows input').forEach(el=>el.onchange=()=>{dirty=true;status('Selection changed. Recheck required before sending.');buttons();});
+   dirty=false;buttons();
+ }
+ $('fwJsonLoad').onclick=async()=>{
+   if(busy)return;
+   const file=$('fourweekJsonFile').files[0];if(!file){status('Choose the current Four-Week Sender JSON.',true);return;}
+   if(!file.name.endsWith('.json')||file.size>2500000){status('Select the exported private JSON file (maximum 2.5 MB).',true);return;}
+   busy=true;buttons();
+   try{const text=await file.text();pf=await action('load',text);render();status('Four-Week JSON validated in teacher-private sender staging. Review every row and send a teacher-only test.');}
+   catch(e){pf=null;status('Could not load: '+e.message,true);}
+   finally{busy=false;buttons();}
+ };
+ $('fwJsonRecheck').onclick=async()=>{
+   if(!pf||busy)return;busy=true;buttons();
+   try{pf=await action('preflight',{excludedStudentKeys:omitted()});render();status('Recipient recheck completed.');}
+   catch(e){status('Recheck failed: '+e.message,true);dirty=true;}
+   finally{busy=false;buttons();}
+ };
+ $('fwJsonPreview').onclick=()=>{
+   if(!pf||dirty)return;const row=pf.rows.find(r=>r.sendable&&r.studentKey===$('fwJsonTestStudent').value);
+   if(!row){status('Choose a ready student first.',true);return;}
+   $('fwJsonEmailFrame').srcdoc=row.htmlBody;$('fwJsonEmailPreview').hidden=false;
+   status('Teacher-only email preview. Recipients are shown above. Nothing sent.');
+ };
+ $('fwJsonTest').onclick=async()=>{
+   if(!pf||dirty||busy)return;busy=true;buttons();
+   try{const result=await action('test',{...request(),studentKey:$('fwJsonTestStudent').value});status(result.message+' No students or families were emailed.');}
+   catch(e){status('Teacher test failed: '+e.message,true);}
+   finally{busy=false;buttons();}
+ };
+ $('fwJsonLive').onclick=async()=>{
+   if(!pf||dirty||busy||!pf.canSendLive)return;
+   const count=pf.sendableMessageCount,recipients=pf.recipientCountToSend;
+   if(!confirm('LIVE SEND: '+count+' REAL student emails to '+recipients+' total recipients, including the BCC addresses shown. NO PDFs. THIS IS NOT A TEST. Continue?'))return;
+   const typed=prompt('Type LIVE SEND '+count+' to authorize this exact batch:');
+   if(typed!=='LIVE SEND '+count){status('No email sent; live confirmation was not completed.');return;}
+   busy=true;buttons();
+   try{const result=await action('live',{...request(),approval:typed});pf=await action('preflight',{excludedStudentKeys:omitted()});render();status('LIVE SEND result: '+result.sent+' sent, '+result.failed+' failed.',!!result.failed);}
+   catch(e){status('Live send failed: '+e.message,true);}
+   finally{busy=false;buttons();}
+ };
+ buttons();
+})();
+</script>
+</main></body></html>
