@@ -492,3 +492,77 @@ function fourweekSendLive(request){
     return{ok:failed===0,sent:sent,failed:failed,failures:failures};
   }finally{lock.releaseLock();}
 }
+
+/**
+ * Four-Week Drive URL INDEX ONLY. Run manually in the EXISTING sender project's
+ * Apps Script editor after the approved PDFs finish Google Drive sync.
+ * Reads actual file IDs; writes one PRIVATE manifest to the already-established
+ * __MAPS_Student_Data sibling. Never shares files, emails, or changes grades.
+ */
+function fourweekIndexStudentDriveLinks(){
+  assertAuthorized_();
+  const parentId='1NxCNboJvEA2bgT9l8g8Zet4dRiDgrqRo';
+  const pages=DriveApp.getFolderById(parentId);
+  if(pages.getName()!=='__MAPS_Student_Pages')throw new Error('MAPS student folder root identity changed.');
+  const parents=pages.getParents();
+  if(!parents.hasNext())throw new Error('Student Pages parent folder is missing.');
+  const curriculum=parents.next();
+  if(curriculum.getName()!=='~Curriculum'||parents.hasNext())throw new Error('Unexpected parent for MAPS student folders.');
+  const datas=curriculum.getFoldersByName('__MAPS_Student_Data');
+  if(!datas.hasNext())throw new Error('Existing private MAPS Student Data folder is missing.');
+  const data=datas.next();
+  if(datas.hasNext()||data.getId()===parentId)throw new Error('Private MAPS Data destination is ambiguous.');
+  const students=[],seen={};
+  const dirs=pages.getFolders();
+  while(dirs.hasNext()){
+    const folder=dirs.next();
+    const name=folder.getName();
+    const m=/^([A-Za-z0-9_]+)_([0-9]{4,15})$/.exec(name);
+    if(!m)continue;
+    const sid=m[2];
+    if(seen[sid])throw new Error('Duplicate student ID in MAPS folders; index not saved.');
+    seen[sid]=true;
+    const files=[];
+    const include=(file,kind)=>{
+      if(file.getMimeType()!=='application/pdf')return;
+      const fname=file.getName();
+      if(kind==='assessment'){
+        if(!/^Quickcheck_Algebra_[A-Za-z]{3}_[0-9]{1,2}_[a-f0-9]{8}_Annotated\.pdf$/.test(fname) || fname.indexOf('Nov_20_')>=0)return;
+      }else if(fname!=='Algebra1_Progress_Portfolio.pdf')return;
+      const size=Number(file.getSize());
+      if(!Number.isSafeInteger(size)||size<500||size>60000000)throw new Error('Unexpected student PDF size. No index saved.');
+      files.push({name:fname,kind:kind,size:size,url:'https://drive.google.com/file/d/'+file.getId()+'/view'});
+    };
+    const reports=folder.getFilesByName('Algebra1_Progress_Portfolio.pdf');
+    while(reports.hasNext())include(reports.next(),'report');
+    const af=folder.getFoldersByName('assessments');
+    if(af.hasNext()){
+      const assessmentFolder=af.next();
+      if(af.hasNext())throw new Error('Duplicate assessment folders for a student.');
+      const docs=assessmentFolder.getFiles();
+      while(docs.hasNext())include(docs.next(),'assessment');
+    }
+    const names={};
+    files.forEach(f=>{if(names[f.name])throw new Error('Duplicate named PDFs in a student folder.');names[f.name]=true;});
+    students.push({student_id:sid,folder_name:name,
+      folder_url:'https://drive.google.com/drive/folders/'+folder.getId(),files:files});
+    if(students.length>120)throw new Error('Too many student folders.');
+  }
+  if(students.length<1)throw new Error('No verified student folders found.');
+  const manifest={schema:'maps-student-drive-link-index/1',
+    parent_folder_id:parentId,generated_at:new Date().toISOString(),students:students};
+  const json=JSON.stringify(manifest,null,2)+'\n';
+  if(json.length>500000)throw new Error('Student link index is unexpectedly large.');
+  const existing=data.getFilesByName('maps_student_drive_links.json');
+  if(existing.hasNext()){
+    const target=existing.next();
+    if(existing.hasNext())throw new Error('Duplicate private link indexes; no changes made.');
+    target.setContent(json);
+  }else{
+    data.createFile('maps_student_drive_links.json',json,'application/json');
+  }
+  return {ok:true,student_folders:students.length,
+    indexed_assessments:students.reduce((n,s)=>n+s.files.filter(f=>f.kind==='assessment').length,0),
+    index_path:'~Curriculum/__MAPS_Student_Data/maps_student_drive_links.json',
+    note:'INDEX ONLY. No permissions, student files or emails changed.'};
+}
