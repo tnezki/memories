@@ -1,5 +1,5 @@
 const STUDENT_DATA_EMAIL = Object.freeze({
-  APP_VERSION: '3.6',
+  APP_VERSION: '3.7',
   PACKAGE_SCHEMA: 'portfolio-email-sender-package/1.0',
   APP_FOLDER: '_Student Data Tools Email Sender',
   CURRENT_FOLDER: 'Current Package',
@@ -393,6 +393,10 @@ function fourweekLoadJson(text){
     if(expected!==String(row.message_sha256||'').toLowerCase())
       throw new Error('Private Four-Week email content hash mismatch. Export again from the teacher tool.');
   });
+  // Do not discard the staged source while an active or unresolved delivery job exists.
+  const prior=fourweekCurrentJob_();
+  if(prior&&prior.status!=='COMPLETE')
+    throw new Error('A Four-Week delivery is still running or requires review. Do not replace its JSON.');
   const app=getAppFolder_(),old=app.getFoldersByName(FOURWEEK_JSON.FOLDER);
   while(old.hasNext())old.next().setTrashed(true);
   const dir=app.createFolder(FOURWEEK_JSON.FOLDER);
@@ -400,8 +404,8 @@ function fourweekLoadJson(text){
   return fourweekPreflight({excludedStudentKeys:[]});
 }
 
-function fourweekRead_(){
-  assertAuthorized_();
+function fourweekRead_(forWorker){
+  if(forWorker)fourweekWorkerIdentity_();else assertAuthorized_();
   const app=getAppFolder_(),it=app.getFoldersByName(FOURWEEK_JSON.FOLDER);
   if(!it.hasNext())throw new Error('No Four-Week JSON loaded. Export it from the Four-Week Tool and load it here.');
   const folder=it.next();if(it.hasNext())throw new Error('Duplicate Four-Week staging folders.');
@@ -419,8 +423,10 @@ function fourweekPreflight(request){
   assertAuthorized_();request=request||{};
   const data=fourweekRead_();
   const excluded=new Set((Array.isArray(request.excludedStudentKeys)?request.excludedStudentKeys:[]).map(String));
-  const sent=new Set(readSendLog_().filter(x=>x.mode==='LIVE'&&x.status==='SENT')
-     .map(x=>String(x.student_key)+'|'+String(x.report_sha256).toLowerCase()));
+  const sent=fourweekAlreadySent_();
+  const job=fourweekCurrentJob_();
+  const jobMap=new Map(job&&fourweekJobFingerprint_(data)===job.sourceFingerprint
+    ?job.rows.map(r=>[r.studentKey,r]):[]);
   const rows=data.messages.map(function(r){
     const issues=[],included=!excluded.has(r.student_key);
     if(!isValidEmail_(r.to))issues.push('Missing valid student email');
@@ -431,20 +437,27 @@ function fourweekPreflight(request){
     const hash=sha256Text_(r.student_key+'\n'+r.to+'\n'+r.bcc.join(',')+'\n'+r.htmlBody);
     if(hash!==String(r.message_sha256||''))issues.push('Email body changed after export');
     const alreadySent=sent.has(String(r.student_key)+'|'+hash);
+    const journalRow=jobMap.get(r.student_key);
+    const journalStatus=journalRow&&!alreadySent?journalRow.status:'';
     return {studentKey:r.student_key,studentName:r.student_name,period:r.period,
        to:r.to,bcc:r.bcc,subject:r.subject,htmlBody:r.htmlBody,textBody:r.textBody,
        messageSha256:hash,reportSha256:hash,course:'Algebra 1',unit:0,
        included:included,issues:issues,alreadySent:alreadySent,
-       sendable:included&&!issues.length&&!alreadySent,
-       status:!included?'OMITTED':issues.length?'BLOCKED':alreadySent?'ALREADY SENT':'READY'};
+       sendable:included&&!issues.length&&!alreadySent&&!journalStatus,
+       status:!included?'OMITTED':issues.length?'BLOCKED':alreadySent?'ALREADY SENT':
+         journalStatus==='UNCERTAIN'?'NEEDS REVIEW':journalStatus==='IN_FLIGHT'?'PROCESSING':
+         journalStatus==='QUEUED'?'QUEUED':journalStatus==='SENT'?'RECORDED SENT':'READY'};
   });
   rows.sort((a,b)=>naturalCompare_(a.period,b.period)||a.studentName.localeCompare(b.studentName));
-  const ready=rows.filter(x=>x.sendable),total=ready.reduce((n,r)=>n+1+r.bcc.length,0);
+  const ready=rows.filter(x=>x.sendable),total=ready.reduce((n,r)=>
+    n+1+dedupeEmails_(r.bcc.filter(e=>e.toLowerCase()!==r.to.toLowerCase())).length,0);
   const blocking=rows.filter(x=>x.included&&x.issues.length).length;
+  const activeJob=job&&job.status!=='COMPLETE';
   const out={ok:true,source:'FOURWEEK_JSON',generatedAt:data.generated_at||'',
+     alreadySentCount:rows.filter(r=>r.alreadySent).length,
      rows:rows,sendableMessageCount:ready.length,recipientCountToSend:total,blockingCount:blocking,
-     remainingRecipientQuota:MailApp.getRemainingDailyQuota(),
-     canSendLive:!blocking&&ready.length>0&&MailApp.getRemainingDailyQuota()>=total};
+     remainingRecipientQuota:MailApp.getRemainingDailyQuota(),delivery:fourweekJobPublic_(job),
+     canSendLive:!activeJob&&!blocking&&ready.length>0&&MailApp.getRemainingDailyQuota()>=total};
   out.digest=sha256Text_(JSON.stringify(rows.map(x=>({id:x.studentKey,sha:x.messageSha256,
     to:x.to,bcc:x.bcc,included:x.included,issues:x.issues,alreadySent:x.alreadySent}))));
   return out;
@@ -466,31 +479,6 @@ function fourweekSendTest(request){
     name:c.teacherDisplayName});
   appendSendLog_(row,'TEST',c.teacherEmail,'','SENT','');
   return{ok:true,message:'One exact Four-Week email sent to the teacher only.',studentName:row.studentName};
-}
-
-function fourweekSendLive(request){
-  const c=getConfig_();assertAuthorized_();request=request||{};
-  const lock=LockService.getScriptLock();
-  if(!lock.tryLock(30000))throw new Error('Another email send is running.');
-  try{
-    const pf=fourweekPreflight(request);fourweekGuard_(request,pf);
-    const rows=pf.rows.filter(x=>x.sendable);
-    if(!rows.length||!pf.canSendLive)throw new Error('The live send is not ready.');
-    if(request.approval!=='LIVE SEND '+rows.length)throw new Error('Explicit live-send confirmation is missing.');
-    if(MailApp.getRemainingDailyQuota()<pf.recipientCountToSend)throw new Error('Insufficient recipient quota.');
-    let sent=0,failed=0;const failures=[];
-    for(const row of rows){
-      try{
-        const args={to:row.to,subject:row.subject,body:row.textBody,htmlBody:row.htmlBody,name:c.teacherDisplayName};
-        const bcc=dedupeEmails_(row.bcc.filter(e=>e.toLowerCase()!==row.to.toLowerCase()));
-        if(bcc.length)args.bcc=bcc.join(',');
-        MailApp.sendEmail(args);
-        appendSendLog_(row,'LIVE',row.to,bcc.join('|'),'SENT','');sent++;
-      }catch(e){const error=safeError_(e);failed++;failures.push({studentName:row.studentName,error:error});
-        appendSendLog_(row,'LIVE',row.to,'','FAILED',error);}
-    }
-    return{ok:failed===0,sent:sent,failed:failed,failures:failures};
-  }finally{lock.releaseLock();}
 }
 
 /**
@@ -565,4 +553,298 @@ function fourweekIndexStudentDriveLinks(){
     indexed_assessments:students.reduce((n,s)=>n+s.files.filter(f=>f.kind==='assessment').length,0),
     index_path:'~Curriculum/__MAPS_Student_Data/maps_student_drive_links.json',
     note:'INDEX ONLY. No permissions, student files or emails changed.'};
+}
+
+// Four-Week reliability layer, additive to the legacy PDF ZIP transport.
+// All state lives in teacher-private Drive. Never use PropertiesService to store student rows.
+const FOURWEEK_DELIVERY = Object.freeze({
+  API_VERSION:'fourweek-delivery/2',
+  CURRENT_JOB_FILE:'fourweek_current_delivery_job.json',
+  HISTORY_FOLDER:'FourWeek Delivery History',
+  WORKER:'fourweekDeliveryWorker',
+  MAX_PER_RUN:10,
+  MAX_LOG_ERRORS:12
+});
+
+function fourweekDeliveryInfo(){
+  assertAuthorized_();
+  let staged=false;
+  try{fourweekRead_();staged=true;}catch(e){if(!/No Four-Week JSON loaded/.test(safeError_(e)))throw e;}
+  return {apiVersion:FOURWEEK_DELIVERY.API_VERSION,staged:staged,
+    workerConfigured:fourweekWorkerConfigured_(),job:fourweekJobPublic_(fourweekCurrentJob_())};
+}
+
+// The Apps Script editor requires a one-time authorization for installable triggers.
+// Running this by hand validates the permission but sends no email and leaves no trigger.
+function fourweekAuthorizeDelivery(){
+  assertAuthorized_();
+  const job=fourweekCurrentJob_();
+  if(job&&job.status==='RUNNING')throw new Error('Do not change trigger authorization during an active delivery.');
+  const created=fourweekEnsureWorkerTrigger_();
+  if(created)fourweekRemoveWorkerTriggers_();
+  return {ok:true,apiVersion:FOURWEEK_DELIVERY.API_VERSION,message:'Delivery trigger authorization is ready. No emails sent.'};
+}
+
+function fourweekCurrentJob_(){
+  const f=getOptionalSingleFile_(getAppFolder_(),FOURWEEK_DELIVERY.CURRENT_JOB_FILE);
+  if(!f)return null;
+  const job=JSON.parse(f.getBlob().getDataAsString('UTF-8'));
+  if(job.schema!==FOURWEEK_DELIVERY.API_VERSION||!Array.isArray(job.rows))
+    throw new Error('Delivery journal is invalid. No sends permitted.');
+  return job;
+}
+function fourweekSaveJob_(job){
+  job.updatedAt=new Date().toISOString();
+  const app=getAppFolder_(),f=getOptionalSingleFile_(app,FOURWEEK_DELIVERY.CURRENT_JOB_FILE);
+  const bytes=JSON.stringify(job);
+  if(f)f.setContent(bytes);else app.createFile(FOURWEEK_DELIVERY.CURRENT_JOB_FILE,bytes,'application/json');
+}
+function fourweekArchiveJob_(job){
+  if(!job)return;
+  if(job.status!=='COMPLETE')
+    throw new Error('Active delivery journal cannot be replaced.');
+  const app=getAppFolder_(),it=app.getFoldersByName(FOURWEEK_DELIVERY.HISTORY_FOLDER);
+  const history=it.hasNext()?it.next():app.createFolder(FOURWEEK_DELIVERY.HISTORY_FOLDER);
+  if(it.hasNext())throw new Error('Duplicate delivery history folders.');
+  const name='delivery_'+job.id+'.json';
+  if(!getOptionalSingleFile_(history,name))history.createFile(name,JSON.stringify(job),'application/json');
+}
+function fourweekJobPublic_(job){
+  if(!job)return null;
+  const counts={queued:0,inFlight:0,sent:0,uncertain:0};
+  const unresolved=[];
+  job.rows.forEach(function(r){
+    if(r.status==='QUEUED')counts.queued++;
+    if(r.status==='IN_FLIGHT')counts.inFlight++;
+    if(r.status==='SENT')counts.sent++;
+    if(r.status==='UNCERTAIN'){
+      counts.uncertain++;
+      if(unresolved.length<FOURWEEK_DELIVERY.MAX_LOG_ERRORS)
+        unresolved.push({studentKey:r.studentKey,studentName:r.studentName,
+          error:r.error||'Send outcome requires review.'});
+    }
+  });
+  return {id:job.id,status:job.status,createdAt:job.createdAt,updatedAt:job.updatedAt,
+    total:job.rows.length,counts:counts,unresolved:unresolved,
+    excludedStudentKeys:job.excludedStudentKeys||[],message:job.message||'',
+    lastRunAt:job.lastRunAt||'',apiVersion:FOURWEEK_DELIVERY.API_VERSION};
+}
+function fourweekDeliveryStatus(){
+  assertAuthorized_();
+  return {apiVersion:FOURWEEK_DELIVERY.API_VERSION,workerConfigured:fourweekWorkerConfigured_(),
+    job:fourweekJobPublic_(fourweekCurrentJob_())};
+}
+function fourweekWorkerConfigured_(){
+  return ScriptApp.getProjectTriggers().some(t=>t.getHandlerFunction()===FOURWEEK_DELIVERY.WORKER);
+}
+function fourweekEnsureWorkerTrigger_(){
+  const existing=ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()===FOURWEEK_DELIVERY.WORKER);
+  if(existing.length>1)throw new Error('Multiple delivery workers configured. Check Apps Script triggers before sending.');
+  if(existing.length)return false;
+  ScriptApp.newTrigger(FOURWEEK_DELIVERY.WORKER).timeBased().everyMinutes(1).create();
+  return true;
+}
+function fourweekRemoveWorkerTriggers_(){
+  ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()===FOURWEEK_DELIVERY.WORKER)
+    .forEach(t=>ScriptApp.deleteTrigger(t));
+}
+function fourweekJobFingerprint_(data){
+  return sha256Text_(JSON.stringify(data.messages.map(r=>[r.student_key,r.message_sha256])));
+}
+function fourweekAlreadySent_(){
+  return new Set(readSendLog_().filter(r=>
+    (r.mode==='LIVE'||r.mode==='RECONCILED')&&r.status==='SENT')
+    .map(r=>String(r.student_key)+'|'+String(r.report_sha256).toLowerCase()));
+}
+
+// This RPC returns quickly. It DOES NOT send the whole class in a browser request.
+function fourweekSendLive(request){
+  assertAuthorized_();request=request||{};
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(10000))throw new Error('Another delivery action is running. Check delivery status.');
+  try{
+    const existing=fourweekCurrentJob_();
+    if(existing&&existing.status!=='COMPLETE')
+      throw new Error('An earlier delivery job requires completion/review. No new batch started.');
+    const pf=fourweekPreflight(request);fourweekGuard_(request,pf);
+    const rows=pf.rows.filter(r=>r.sendable);
+    if(!rows.length||!pf.canSendLive)throw new Error('No eligible unsent students or insufficient recipient quota.');
+    if(request.approval!=='CONFIRM_LIVE_SEND_V2')throw new Error('Final teacher approval is required.');
+    const data=fourweekRead_();
+    const job={schema:FOURWEEK_DELIVERY.API_VERSION,id:Utilities.getUuid(),
+      sourceFingerprint:fourweekJobFingerprint_(data),status:'RUNNING',
+      createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),
+      excludedStudentKeys:pf.rows.filter(r=>!r.included).map(r=>r.studentKey),
+      rows:rows.map(r=>({studentKey:r.studentKey,studentName:r.studentName,
+        messageSha256:r.messageSha256,status:'QUEUED',attemptId:'',error:''})),
+      message:'Delivery queued; server worker continues independently of the browser.',lastRunAt:''};
+    // Install first: a denied trigger authorization must not create a stranded live job.
+    fourweekEnsureWorkerTrigger_();
+    try{
+      // Historical jobs are archived before a new record overwrites the current pointer.
+      if(existing)fourweekArchiveJob_(existing);
+      fourweekSaveJob_(job);
+    }catch(e){fourweekRemoveWorkerTriggers_();throw e;}
+    return {ok:true,queued:rows.length,job:fourweekJobPublic_(job),
+      message:'Delivery job started. The page can be closed; no browser connection is needed.'};
+  }finally{lock.releaseLock();}
+}
+
+function fourweekWorkerIdentity_(){
+  const expected=getConfig_().teacherEmail;
+  const actual=String(Session.getEffectiveUser().getEmail()||'').trim().toLowerCase();
+  if(!actual||actual!==expected)throw new Error('Delivery worker account mismatch.');
+}
+// Time-driven triggers can have a blank ActiveUser. EffectiveUser MUST match the teacher.
+function fourweekDeliveryWorker(){
+  fourweekWorkerIdentity_();
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(1000))return {ok:true,busy:true};
+  try{
+    let job=fourweekCurrentJob_();
+    if(!job||job.status!=='RUNNING'){
+      try{fourweekRemoveWorkerTriggers_();}catch(_ignored){}
+      return {ok:true,idle:true};
+    }
+    // If the previous execution died after a send began, its outcome is unknowable.
+    // It must NEVER be retried automatically.
+    const receiptSet=fourweekAlreadySent_();
+    job.rows.filter(r=>r.status==='IN_FLIGHT').forEach(r=>{
+      if(receiptSet.has(r.studentKey+'|'+r.messageSha256)){
+        r.status='SENT';r.error='';
+      }else{
+        r.status='UNCERTAIN';
+        r.error='Previous execution ended during email delivery. Verify in Gmail before deciding next action.';
+      }
+    });
+    job.lastRunAt=new Date().toISOString();
+    fourweekSaveJob_(job);
+    let data;
+    try{
+      data=fourweekRead_(true);
+      if(fourweekJobFingerprint_(data)!==job.sourceFingerprint)
+        throw new Error('Prepared JSON changed during delivery.');
+    }catch(e){
+      job.status='PAUSED';job.message='Source data cannot be verified: '+safeError_(e);
+      fourweekSaveJob_(job);
+      try{fourweekRemoveWorkerTriggers_();}catch(_ignored){}
+      return {ok:false,paused:true};
+    }
+    const byId=new Map(data.messages.map(r=>[r.student_key,r]));
+    const c=getConfig_();
+    let processed=0;
+    for(const r of job.rows){
+      if(processed>=FOURWEEK_DELIVERY.MAX_PER_RUN)break;
+      if(r.status!=='QUEUED')continue;
+      const raw=byId.get(r.studentKey);
+      // Recheck signed content even after a Drive file was manually edited.
+      const currentHash=raw?sha256Text_(raw.student_key+'\n'+raw.to+'\n'+raw.bcc.join(',')+'\n'+raw.htmlBody):'';
+      if(!raw||String(raw.message_sha256)!==r.messageSha256||currentHash!==r.messageSha256
+        ||raw.identity_verified!==true||!isValidEmail_(raw.to)
+        ||raw.bcc.some(e=>!isValidEmail_(e))){
+        job.status='PAUSED';job.message='Staged student email changed. No further sends.';
+        fourweekSaveJob_(job);break;
+      }
+      // Recheck durable historical receipts immediately before each email.
+      if(fourweekAlreadySent_().has(r.studentKey+'|'+r.messageSha256)){
+        r.status='SENT';fourweekSaveJob_(job);continue;
+      }
+      const bcc=dedupeEmails_(raw.bcc.filter(e=>e.toLowerCase()!==raw.to.toLowerCase()));
+      if(MailApp.getRemainingDailyQuota()<1+bcc.length){
+        job.status='PAUSED';job.message='Insufficient email recipient quota; queued students have not been attempted.';
+        fourweekSaveJob_(job);break;
+      }
+      // Persist the in-flight marker BEFORE calling MailApp.
+      r.status='IN_FLIGHT';r.attemptId=Utilities.getUuid();r.attemptAt=new Date().toISOString();
+      fourweekSaveJob_(job);
+      const args={to:raw.to,subject:raw.subject,body:raw.textBody,
+        htmlBody:raw.htmlBody,name:c.teacherDisplayName};
+      if(bcc.length)args.bcc=bcc.join(',');
+      let sendError=null;
+      try{MailApp.sendEmail(args);}catch(e){sendError=e;}
+      if(sendError){
+        // MailApp exceptions are not proof that the provider did NOT accept the message.
+        r.status='UNCERTAIN';r.error='Mail provider outcome uncertain: '+safeError_(sendError);
+        fourweekSaveJob_(job);
+      }else{
+        try{
+          appendSendLog_({course:'Algebra 1',unit:0,studentKey:r.studentKey,
+            reportSha256:r.messageSha256},'LIVE',raw.to,bcc.join('|'),'SENT','');
+          r.status='SENT';r.error='';fourweekSaveJob_(job);
+        }catch(e){
+          // A successful MailApp return + failed receipt write is still uncertain.
+          r.status='UNCERTAIN';r.error='MailApp returned success, but receipt journal failed: '+safeError_(e);
+          fourweekSaveJob_(job);
+        }
+      }
+      processed++;
+    }
+    if(job.status==='RUNNING'&&!job.rows.some(r=>r.status==='QUEUED')){
+      job.status=job.rows.some(r=>r.status==='UNCERTAIN')?'NEEDS_REVIEW':'COMPLETE';
+      job.message=job.status==='COMPLETE'?'All queued messages recorded as sent.':'Some deliveries need manual reconciliation; no automatic retries.';
+      fourweekSaveJob_(job);
+    }
+    if(job.status!=='RUNNING'){
+      // A cleanup failure is harmless: later worker ticks are inert.
+      try{fourweekRemoveWorkerTriggers_();}catch(e){}
+    }
+    return {ok:true,job:fourweekJobPublic_(job)};
+  }finally{lock.releaseLock();}
+}
+
+function fourweekResumeDelivery(){
+  assertAuthorized_();
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(10000))throw new Error('Delivery worker is busy; retry after checking status.');
+  try{
+    const job=fourweekCurrentJob_();
+    if(!job||job.status!=='PAUSED')throw new Error('There is no paused delivery to resume.');
+    if(!job.rows.some(r=>r.status==='QUEUED'))
+      throw new Error('No queued rows remain; resolve uncertain outcomes instead.');
+    const data=fourweekRead_();
+    if(fourweekJobFingerprint_(data)!==job.sourceFingerprint)
+      throw new Error('Prepared JSON changed; cannot safely resume.');
+    fourweekEnsureWorkerTrigger_();
+    job.status='RUNNING';job.message='Teacher resumed only the remaining queued messages.';
+    fourweekSaveJob_(job);
+    return {ok:true,job:fourweekJobPublic_(job)};
+  }finally{lock.releaseLock();}
+}
+
+// Explicit repair for a trigger accidentally removed while a queued job is active.
+function fourweekRestoreWorker(){
+  assertAuthorized_();
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(10000))throw new Error('Delivery worker is busy.');
+  try{
+    const job=fourweekCurrentJob_();
+    if(!job||job.status!=='RUNNING')throw new Error('No running job needs a worker.');
+    fourweekEnsureWorkerTrigger_();
+    return {ok:true,job:fourweekJobPublic_(job),workerConfigured:fourweekWorkerConfigured_()};
+  }finally{lock.releaseLock();}
+}
+
+// Optional manual evidence reconciliation, never an automatic resend.
+// Teacher must inspect Sent and explicitly confirm the matching exact student message.
+function fourweekConfirmSentAfterReview(studentKey,reference){
+  assertAuthorized_();
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(10000))throw new Error('Delivery worker is busy.');
+  try{
+    const job=fourweekCurrentJob_();
+    if(!job||job.status!=='NEEDS_REVIEW')throw new Error('No unresolved delivery job is ready for reconciliation.');
+    const r=job.rows.find(x=>x.studentKey===String(studentKey||'')&&x.status==='UNCERTAIN');
+    if(!r)throw new Error('Select a student with an uncertain outcome.');
+    if(!/^[A-Za-z0-9_-]{8,100}$/.test(String(reference||'')))
+      throw new Error('Enter the Gmail sent-message ID as verification evidence.');
+    // A supplied Gmail ID is teacher attestation, not independently verified by the sender.
+    appendSendLog_({course:'Algebra 1',unit:0,studentKey:r.studentKey,
+      reportSha256:r.messageSha256},'RECONCILED','','','SENT','Confirmed by teacher in Gmail: '+reference);
+    r.status='SENT';r.error='';r.reviewReference=reference;
+    if(!job.rows.some(x=>x.status==='UNCERTAIN')){
+      job.status='COMPLETE';job.message='All messages recorded as sent, including teacher-reviewed evidence.';
+    }
+    fourweekSaveJob_(job);
+    return {ok:true,job:fourweekJobPublic_(job)};
+  }finally{lock.releaseLock();}
 }

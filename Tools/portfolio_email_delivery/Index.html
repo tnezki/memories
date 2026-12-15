@@ -11,6 +11,13 @@ body{font-family:Arial,sans-serif;background:#f3f5f8;color:#17202a;margin:0}main
 <div class="actions"><input id="fourweekJsonFile" type="file" accept=".json,application/json" style="flex:1;min-width:250px">
 <button id="fwJsonLoad" class="primary" type="button">Load Sender JSON</button></div>
 <div id="fwJsonStatus" class="status">No Four-Week JSON loaded. Nothing has been sent.</div>
+<div class="card" id="fwDeliveryPanel" hidden style="border:1px solid #bdd6c5;margin-top:12px;background:#f7fbfa">
+ <div class="actions"><strong id="fwDeliveryLabel">Delivery status</strong><button id="fwJsonResume" hidden type="button">Resume queued only</button><button id="fwJsonRestore" hidden type="button">Restore delivery worker</button></div>
+ <p id="fwDeliveryCounts" style="margin:9px 0;font-weight:700" aria-live="polite"></p>
+ <div style="height:12px;background:#e3ebef;border-radius:9px;overflow:hidden"><div id="fwDeliveryBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="height:100%;background:#30865e;width:0%;transition:width .2s"></div></div>
+ <div id="fwDeliveryMessage" class="muted" style="margin-top:8px"></div><div id="fwDeliveryUpdated" class="muted"></div>
+ <div id="fwDeliveryUncertain" hidden style="margin-top:12px;border:1px solid #e0b58a;background:#fff9ef;border-radius:8px"></div>
+</div>
 <div class="tablewrap" style="max-height:430px;overflow:auto"><table style="min-width:880px"><thead><tr><th>Include</th><th>Student</th><th>Period</th><th>To</th><th>Guardian/support BCC</th><th>Verified</th></tr></thead><tbody id="fwJsonRows"></tbody></table></div>
 <div class="actions" style="padding-top:12px"><button id="fwJsonRecheck" disabled>Recheck Recipients</button><span class="right" id="fwJsonCount"></span></div>
 <div class="actions" style="padding-top:10px"><label>Teacher-only test <select id="fwJsonTestStudent" disabled></select></label><button id="fwJsonPreview" disabled>Preview Email</button><button id="fwJsonTest" disabled>Send Test to Me</button>
@@ -66,76 +73,211 @@ $('send').onclick=async()=>{if(busy)return;try{if(!pf||dirty)throw new Error('Cl
 init();
 </script>
 <script>
-(()=>{'use strict';
- const $=id=>document.getElementById(id);let pf=null,busy=false,dirty=false;
+(() => {'use strict';
+ const API='fourweek-delivery/2';
+ const $=id=>document.getElementById(id);
  const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ let pf=null,job=null,busy=false,dirty=false,apiReady=false,recovering=false,uncertainConnection=false,workerConfigured=false;
  const action=(name,arg)=>new Promise((resolve,reject)=>{
-   const runner=google.script.run.withSuccessHandler(resolve).withFailureHandler(e=>reject(new Error(e&&e.message||String(e))));
-   if(name==='load')runner.fourweekLoadJson(arg);
+   const runner=google.script.run.withSuccessHandler(resolve).withFailureHandler(e=>reject(Error(e&&e.message||String(e))));
+   if(name==='info')runner.fourweekDeliveryInfo();
+   else if(name==='load')runner.fourweekLoadJson(arg);
    else if(name==='preflight')runner.fourweekPreflight(arg);
+   else if(name==='status')runner.fourweekDeliveryStatus();
    else if(name==='test')runner.fourweekSendTest(arg);
    else if(name==='live')runner.fourweekSendLive(arg);
+   else if(name==='resume')runner.fourweekResumeDelivery();
+   else if(name==='restore')runner.fourweekRestoreWorker();
+   else if(name==='reconcile')runner.fourweekConfirmSentAfterReview(arg.studentKey,arg.gmailId);
    else reject(Error('Unknown Four-Week sender action.'));
  });
- const status=(msg,bad=false)=>{const el=$('fwJsonStatus');el.className='status '+(bad?'bad':'ok');el.textContent=msg;};
- const omitted=()=>[...document.querySelectorAll('#fwJsonRows input[type=checkbox]')].filter(e=>!e.checked).map(e=>e.value);
- const request=()=>({excludedStudentKeys:omitted(),digest:pf?.digest});
+ function status(msg,bad=false){
+   $('fwJsonStatus').className='status '+(bad?'bad':'ok');
+   $('fwJsonStatus').textContent=msg;
+ }
+ function liveJob(){return !!job&&job.status!=='COMPLETE';}
+ const omitted=()=>[...document.querySelectorAll('#fwJsonRows input[type=checkbox]')]
+   .filter(e=>!e.checked).map(e=>e.value);
+ const request=()=>({excludedStudentKeys:omitted(),digest:pf&&pf.digest});
  function buttons(){
-   const ok=pf&&!dirty&&!busy,ready=ok&&pf.rows.some(r=>r.sendable);
-   $('fwJsonLoad').disabled=busy;$('fourweekJsonFile').disabled=busy;
-   $('fwJsonRecheck').disabled=!pf||busy;$('fwJsonTestStudent').disabled=!ready;
-   $('fwJsonTest').disabled=!ready;$('fwJsonPreview').disabled=!ready;$('fwJsonLive').disabled=!(ready&&pf.canSendLive);
-   $('fwJsonLive').textContent=ready&&pf.canSendLive?'LIVE SEND — EMAIL '+pf.sendableMessageCount+' STUDENTS NOW':'LIVE SEND — NOT READY';
+   const ready=apiReady&&!busy&&!dirty&&!uncertainConnection&&pf&&!liveJob();
+   const hasReady=ready&&pf.rows.some(r=>r.sendable);
+   $('fwJsonLoad').disabled=!apiReady||busy||liveJob()||uncertainConnection;
+   $('fourweekJsonFile').disabled=!apiReady||busy||liveJob()||uncertainConnection;
+   $('fwJsonRecheck').disabled=!apiReady||!pf||busy||uncertainConnection;
+   $('fwJsonTestStudent').disabled=!hasReady;
+   $('fwJsonTest').disabled=!hasReady;
+   $('fwJsonPreview').disabled=!hasReady;
+   $('fwJsonLive').disabled=!(hasReady&&pf.canSendLive);
+   $('fwJsonLive').textContent=hasReady&&pf.canSendLive
+     ?'LIVE SEND — START '+pf.sendableMessageCount+' STUDENT MESSAGES':'LIVE SEND — NOT READY';
+   $('fwJsonResume').hidden=!(apiReady&&!busy&&job&&job.status==='PAUSED');
+   $('fwJsonRestore').hidden=!(apiReady&&!busy&&job&&job.status==='RUNNING'&&!workerConfigured);
  }
  function render(){
    if(!pf)return;
-   $('fwJsonRows').innerHTML=pf.rows.map(r=>`<tr><td><input type="checkbox" value="${esc(r.studentKey)}" ${r.included?'checked':''}></td>
+   $('fwJsonRows').innerHTML=pf.rows.map(r=>`<tr><td><input type="checkbox" value="${esc(r.studentKey)}" ${r.included?'checked':''} ${liveJob()?'disabled':''}></td>
      <td><strong>${esc(r.studentName)}</strong></td><td>${esc(r.period)}</td><td>${esc(r.to)}</td>
      <td>${r.bcc.map(x=>`<span class="pill">${esc(x)}</span>`).join('')||'none'}</td><td>${esc(r.status)}${r.issues.map(x=>'<div class="err">'+esc(x)+'</div>').join('')}</td></tr>`).join('');
-   $('fwJsonCount').textContent=pf.sendableMessageCount+' student emails · '+pf.recipientCountToSend+' recipients · '+pf.blockingCount+' blocked';
-   $('fwJsonTestStudent').innerHTML=pf.rows.filter(r=>r.sendable).map(r=>`<option value="${esc(r.studentKey)}">${esc(r.studentName)}</option>`).join('');
-   document.querySelectorAll('#fwJsonRows input').forEach(el=>el.onchange=()=>{dirty=true;status('Selection changed. Recheck required before sending.');buttons();});
+   $('fwJsonCount').textContent=pf.sendableMessageCount+' ready · '+(pf.alreadySentCount||0)+' previously sent · '+pf.recipientCountToSend+' planned recipients · '+pf.blockingCount+' blocked';
+   const prior=$('fwJsonTestStudent').value;
+   $('fwJsonTestStudent').innerHTML=pf.rows.filter(r=>r.sendable)
+     .map(r=>`<option value="${esc(r.studentKey)}">${esc(r.studentName)}</option>`).join('');
+   if(prior&&[...$('fwJsonTestStudent').options].some(x=>x.value===prior))$('fwJsonTestStudent').value=prior;
+   document.querySelectorAll('#fwJsonRows input').forEach(el=>el.onchange=()=>{
+     dirty=true;status('Selection changed. Click Recheck Recipients before testing or sending.');buttons();
+   });
    dirty=false;buttons();
  }
+ function renderJob(){
+   const panel=$('fwDeliveryPanel');
+   if(!job){panel.hidden=true;return;}
+   panel.hidden=false;
+   const c=job.counts||{},sent=c.sent||0,queue=c.queued||0,inflight=c.inFlight||0,unknown=c.uncertain||0;
+   const total=job.total||0,percent=total?Math.round(sent/total*100):0;
+   $('fwDeliveryLabel').textContent=job.status==='COMPLETE'?'Recorded delivery complete':
+     job.status==='RUNNING'?'Sending in server-side batches':
+     job.status==='PAUSED'?'Delivery paused safely': 'Some delivery outcomes require review';
+   $('fwDeliveryCounts').textContent=`${sent} recorded sent / ${total} selected · ${queue} queued · ${inflight} in progress · ${unknown} uncertain`;
+   $('fwDeliveryBar').style.width=percent+'%';
+   $('fwDeliveryBar').setAttribute('aria-valuenow',String(percent));
+   const lastProgress=Date.parse(job.lastRunAt||job.createdAt||'');
+   const stale=job.status==='RUNNING'&&Number.isFinite(lastProgress)&&Date.now()-lastProgress>5*60*1000;
+   $('fwDeliveryMessage').textContent=(job.message||'')+
+     (job.status==='RUNNING'&&!workerConfigured?' WARNING: Delivery worker is not scheduled. Restore it before expecting further progress.':'')+
+     (stale?' No server progress for more than five minutes; inspect Apps Script Executions before attempting any new send.':'');
+   $('fwDeliveryUpdated').textContent=job.updatedAt?'Last journal update: '+job.updatedAt:'';
+   const issues=job.unresolved||[];
+   $('fwDeliveryUncertain').innerHTML=issues.map(r=>`<div style="padding:10px;border-top:1px solid #e6d4c4">
+     <strong>${esc(r.studentName)}</strong> — ${esc(r.error)}<div class="muted">Check Gmail Sent for this exact student's progress email. Never retry blindly.</div>
+     <label>Verified Gmail message ID <input data-gmail-id="${esc(r.studentKey)}" placeholder="Gmail message ID" style="width:205px;padding:7px;border:1px solid #b4c5d0;border-radius:6px"></label>
+     <button data-reconcile="${esc(r.studentKey)}" type="button">Confirm sent from Gmail</button></div>`).join('');
+   $('fwDeliveryUncertain').hidden=!issues.length;
+   $('fwDeliveryUncertain').querySelectorAll('button[data-reconcile]').forEach(b=>b.onclick=async()=>{
+     const key=b.dataset.reconcile,inp=$('fwDeliveryUncertain').querySelector(`input[data-gmail-id="${key}"]`);
+     const gmailId=inp?.value?.trim()||'';
+     if(!/^[A-Za-z0-9_-]{8,100}$/.test(gmailId)){
+       status('Enter the actual Gmail sent-message ID, or leave the outcome unresolved.',true);return;
+     }
+     if(!confirm('I verified this exact student message in Gmail Sent. Mark it as confirmed sent?'))return;
+     busy=true;buttons();
+     try{const result=await action('reconcile',{studentKey:key,gmailId});job=result.job;renderJob();await recheck(true);}
+     catch(e){status('Evidence review was not saved: '+e.message,true);}
+     finally{busy=false;buttons();}
+   });
+   buttons();
+ }
+ async function recheck(silent=false){
+   if(!apiReady||recovering)return;
+   recovering=true;
+   try{
+     const excludes=pf?omitted():(job?.excludedStudentKeys||[]);
+     pf=await action('preflight',{excludedStudentKeys:excludes});
+     if(pf.delivery)job=pf.delivery;
+     render();renderJob();
+     if(!silent)status('Recipient recheck complete. Sending history and exclusions refreshed.');
+   }catch(e){dirty=true;status('Recheck failed: '+e.message,true);}
+   finally{recovering=false;buttons();}
+ }
+ async function refreshStatus(){
+   if(!apiReady)return;
+   try{
+     const result=await action('status');
+     if(result.apiVersion!==API)throw Error('Sender server/frontend version mismatch.');
+     const previous=job?.status;
+     job=result.job;workerConfigured=!!result.workerConfigured;uncertainConnection=false;renderJob();
+     if(job&&['COMPLETE','NEEDS_REVIEW','PAUSED'].includes(job.status)&&previous!==job.status){
+       await recheck(true);
+       status(job.status==='COMPLETE'?'All selected messages recorded in sender journal as sent.':
+         job.status==='NEEDS_REVIEW'?'Some outcomes are uncertain; do not resend those messages. Review below.':
+         'Delivery paused. Pending messages were not attempted.',job.status!=='COMPLETE');
+     }
+     buttons();
+   }catch(e){
+     uncertainConnection=true;
+     status('Cannot reach sender status. Delivery may still be running. DO NOT click LIVE SEND again. '+e.message,true);
+     buttons();
+   }
+ }
+ async function initialize(){
+   try{
+     const info=await action('info');
+     if(info.apiVersion!==API)throw Error('Backend version differs from this page; deploy matching Code.gs and Index.html.');
+     apiReady=true;job=info.job;workerConfigured=!!info.workerConfigured;renderJob();
+     if(info.staged){
+       await recheck(true);
+       status(job?.status==='RUNNING'?'Recovered active delivery journal; live sending continues on the server.':
+         pf&&pf.alreadySentCount===pf.rows.length?'All '+pf.rows.length+' staged student messages were previously recorded as sent. Nothing new was sent by opening this page.':
+         'Saved Four-Week JSON ready for review. Nothing is sent by opening this page.');
+     }else status('Choose your approved Four-Week Sender JSON. No messages have been sent by this page.');
+   }catch(e){
+     apiReady=false;
+     status('Sender not ready. Matching backend and trigger authorization are required: '+e.message,true);
+   }
+   buttons();
+ }
  $('fwJsonLoad').onclick=async()=>{
-   if(busy)return;
-   const file=$('fourweekJsonFile').files[0];if(!file){status('Choose the current Four-Week Sender JSON.',true);return;}
-   if(!file.name.endsWith('.json')||file.size>2500000){status('Select the exported private JSON file (maximum 2.5 MB).',true);return;}
+   if(busy||liveJob()||uncertainConnection)return;
+   const file=$('fourweekJsonFile').files[0];
+   if(!file){status('Choose the current Four-Week Sender JSON.',true);return;}
+   if(!file.name.toLowerCase().endsWith('.json')||file.size>2500000){
+     status('Select a private Four-Week JSON file smaller than 2.5 MB.',true);return;
+   }
    busy=true;buttons();
-   try{const text=await file.text();pf=await action('load',text);render();status('Four-Week JSON validated in teacher-private sender staging. Review every row and send a teacher-only test.');}
-   catch(e){pf=null;status('Could not load: '+e.message,true);}
+   try{pf=await action('load',await file.text());job=pf.delivery||null;render();renderJob();
+     status('Four-Week JSON validated in teacher-private staging. Review recipients and send a teacher-only test.');}
+   catch(e){status('Could not load: '+e.message,true);}
    finally{busy=false;buttons();}
  };
- $('fwJsonRecheck').onclick=async()=>{
-   if(!pf||busy)return;busy=true;buttons();
-   try{pf=await action('preflight',{excludedStudentKeys:omitted()});render();status('Recipient recheck completed.');}
-   catch(e){status('Recheck failed: '+e.message,true);dirty=true;}
-   finally{busy=false;buttons();}
- };
+ $('fwJsonRecheck').onclick=()=>recheck(false);
  $('fwJsonPreview').onclick=()=>{
-   if(!pf||dirty)return;const row=pf.rows.find(r=>r.sendable&&r.studentKey===$('fwJsonTestStudent').value);
+   if(!pf||dirty||liveJob())return;
+   const row=pf.rows.find(r=>r.sendable&&r.studentKey===$('fwJsonTestStudent').value);
    if(!row){status('Choose a ready student first.',true);return;}
    $('fwJsonEmailFrame').srcdoc=row.htmlBody;$('fwJsonEmailPreview').hidden=false;
-   status('Teacher-only email preview. Recipients are shown above. Nothing sent.');
+   status('Teacher-only HTML preview. No email has been sent.');
  };
  $('fwJsonTest').onclick=async()=>{
-   if(!pf||dirty||busy)return;busy=true;buttons();
-   try{const result=await action('test',{...request(),studentKey:$('fwJsonTestStudent').value});status(result.message+' No students or families were emailed.');}
-   catch(e){status('Teacher test failed: '+e.message,true);}
+   if(!pf||dirty||busy||liveJob())return;
+   busy=true;buttons();
+   try{const result=await action('test',{...request(),studentKey:$('fwJsonTestStudent').value});
+     status(result.message+' No students or families were emailed.');}
+   catch(e){status('Teacher test not confirmed: '+e.message,true);}
    finally{busy=false;buttons();}
  };
  $('fwJsonLive').onclick=async()=>{
-   if(!pf||dirty||busy||!pf.canSendLive)return;
+   if(!pf||dirty||busy||liveJob()||!pf.canSendLive||uncertainConnection)return;
    const count=pf.sendableMessageCount,recipients=pf.recipientCountToSend;
-   if(!confirm('LIVE SEND: '+count+' REAL student emails to '+recipients+' total recipients, including the BCC addresses shown. NO PDFs. THIS IS NOT A TEST. Continue?'))return;
-   const typed=prompt('Type LIVE SEND '+count+' to authorize this exact batch:');
-   if(typed!=='LIVE SEND '+count){status('No email sent; live confirmation was not completed.');return;}
+   if(!confirm(`FINAL LIVE SEND\n\nStart a delivery job for ${count} students and ${recipients} total recipients?\nEach student will get one private email; BCC recipients are included.\n\nThe job will continue on the server even if you close this page. Confirm to start.`))return;
    busy=true;buttons();
-   try{const result=await action('live',{...request(),approval:typed});pf=await action('preflight',{excludedStudentKeys:omitted()});render();status('LIVE SEND result: '+result.sent+' sent, '+result.failed+' failed.',!!result.failed);}
-   catch(e){status('Live send failed: '+e.message,true);}
+   try{
+     const result=await action('live',{...request(),approval:'CONFIRM_LIVE_SEND_V2'});
+     job=result.job;workerConfigured=true;renderJob();status('Delivery job accepted. Progress is recorded on the server, independently of this page.');
+   }catch(e){
+     uncertainConnection=true;
+     status('Start response unavailable. A delivery job MAY have started. Checking the server journal; DO NOT press LIVE SEND again. '+e.message,true);
+     await refreshStatus();
+   }finally{busy=false;buttons();}
+ };
+ $('fwJsonResume').onclick=async()=>{
+   if(busy||!job||job.status!=='PAUSED')return;
+   if(!confirm('Resume ONLY the previously queued, never-attempted student messages? Uncertain deliveries will not be retried.'))return;
+   busy=true;buttons();
+   try{const result=await action('resume');job=result.job;workerConfigured=true;renderJob();status('Queued delivery safely resumed.');}
+   catch(e){status('Resume failed: '+e.message,true);}
    finally{busy=false;buttons();}
  };
- buttons();
+ $('fwJsonRestore').onclick=async()=>{
+   if(busy||!job||job.status!=='RUNNING')return;
+   if(!confirm('Restore the server worker for this already-approved delivery job? No new batch will be created.'))return;
+   busy=true;buttons();
+   try{const result=await action('restore');job=result.job;workerConfigured=!!result.workerConfigured;
+     renderJob();status('Delivery worker restored; only queued student messages remain eligible.');}
+   catch(e){status('Cannot restore worker: '+e.message,true);}
+   finally{busy=false;buttons();}
+ };
+ initialize();
+ setInterval(()=>{if(job&&job.status==='RUNNING'||uncertainConnection)refreshStatus();},12000);
 })();
 </script>
 </main></body></html>
