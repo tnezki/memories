@@ -530,6 +530,7 @@ function fourweekIndexStudentDriveLinks(){
       const docs=assessmentFolder.getFiles();
       while(docs.hasNext())include(docs.next(),'assessment');
     }
+    files.sort((a,b)=>a.name.localeCompare(b.name));
     const names={};
     files.forEach(f=>{if(names[f.name])throw new Error('Duplicate named PDFs in a student folder.');names[f.name]=true;});
     students.push({student_id:sid,folder_name:name,
@@ -537,6 +538,7 @@ function fourweekIndexStudentDriveLinks(){
     if(students.length>120)throw new Error('Too many student folders.');
   }
   if(students.length<1)throw new Error('No verified student folders found.');
+  students.sort((a,b)=>a.student_id.localeCompare(b.student_id));
   const manifest={schema:'maps-student-drive-link-index/1',
     parent_folder_id:parentId,generated_at:new Date().toISOString(),students:students};
   const json=JSON.stringify(manifest,null,2)+'\n';
@@ -545,7 +547,13 @@ function fourweekIndexStudentDriveLinks(){
   if(existing.hasNext()){
     const target=existing.next();
     if(existing.hasNext())throw new Error('Duplicate private link indexes; no changes made.');
-    target.setContent(json);
+    let unchanged=false;
+    try{
+      const old=JSON.parse(target.getBlob().getDataAsString('UTF-8'));
+      unchanged=(old.schema===manifest.schema&&old.parent_folder_id===manifest.parent_folder_id&&
+        JSON.stringify(old.students)===JSON.stringify(manifest.students));
+    }catch(e){unchanged=false;}
+    if(!unchanged)target.setContent(json);
   }else{
     data.createFile('maps_student_drive_links.json',json,'application/json');
   }
@@ -553,6 +561,34 @@ function fourweekIndexStudentDriveLinks(){
     indexed_assessments:students.reduce((n,s)=>n+s.files.filter(f=>f.kind==='assessment').length,0),
     index_path:'~Curriculum/__MAPS_Student_Data/maps_student_drive_links.json',
     note:'INDEX ONLY. No permissions, student files or emails changed.'};
+}
+
+/**
+ * Optional one-time setup for automatic link indexing. An installable trigger
+ * runs every 5 minutes under the teacher's existing authorized Apps Script.
+ * Only the private URL index is updated; it never emails, grades, or shares.
+ * Run fourweekEnableAutoLinkIndex() ONCE from the current sender Apps Script.
+ */
+function fourweekEnableAutoLinkIndex(){
+  assertAuthorized_();
+  const handler='fourweekAutoLinkIndexTick';
+  const active=ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()===handler);
+  if(active.length>1)throw new Error('Duplicate automatic link triggers. Investigate before enabling.');
+  const initial=fourweekIndexStudentDriveLinks();
+  if(active.length===0)ScriptApp.newTrigger(handler).timeBased().everyMinutes(5).create();
+  return {ok:true,trigger:'every 5 minutes',initial_index:initial,
+    note:'Automatic link indexing only. No emails, permissions, grades or student files changed.'};
+}
+function fourweekAutoLinkIndexTick(){
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(1000))return {ok:false,note:'Prior index run still active; next scheduled run will retry.'};
+  try{return fourweekIndexStudentDriveLinks();}finally{lock.releaseLock();}
+}
+function fourweekDisableAutoLinkIndex(){
+  assertAuthorized_();
+  ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()==='fourweekAutoLinkIndexTick')
+    .forEach(t=>ScriptApp.deleteTrigger(t));
+  return {ok:true,disabled:true,note:'No other sender triggers were changed.'};
 }
 
 // Four-Week reliability layer, additive to the legacy PDF ZIP transport.
